@@ -1,0 +1,53 @@
+# Project Guardian 2.0 — Deployment Strategy
+
+ Goals
+- Block PII leakage from ingested networks, third-party integrations, logs and UI renderings.
+- Add near-zero latency PII inspection & redaction for streaming and request/response paths.
+- Centralize policy and observability for PII incidents.
+
+Recommended approach (hybrid, layered)
+1. Edge / Ingress layer (Network + API Gateway) — Primary enforcement
+   -   Deploy a PII-filtering plugin at the API Gateway (e.g., Envoy / Kong / Nginx with Lua or a Gateway plugin).
+   -  All external logs, webhooks, and 3rd-party data first pass here; gateway-level enforcement prevents PII from ever entering internal systems.
+   -  Implement a lightweight deterministic rule engine (regex + JSON schema checks) in the gateway plugin for immediate redaction of high-confidence standalone PII (phone, aadhar, passport, upi).
+   -  Millisecond-level; designed to run inline (minimal CPU).
+
+2. Service Mesh Sidecar (per-application) — Secondary enforcement
+   -  Sidecar (e.g., Envoy) or an application-level middleware in services that accept external data and write logs.
+   -  Catches PII missed by the gateway (service-specific fields, internal APIs, device IDs).
+   - Use same detection library (shared container image) as a sidecar or middleware module to sanitize request bodies, responses, and any logs before they’re emitted.
+
+3. DaemonSet log sanitizer for cluster logs / collectors
+   -  Kubernetes DaemonSet that sits on nodes and tailors container stdout/stderr before sending to central log aggregator (Fluentd/FluentBit).
+   -  Prevents accidental PII in logs (third-party libraries, stack traces) from reaching long-term storage.
+   -  Integrate the detector as a plugin for the log forwarder (FluentBit filter) or run a lightweight stream filter as a DaemonSet.
+
+4. Central processing & auditing
+   - Dedicated PII governance service (microservice) accessible via internal API.
+   - Allows updates to detection rules, metrics, and provides a central audit trail for redaction events.
+   - The gateway/sidecars send metadata (non-PII summary, counters, hash of redacted values) to this service for monitoring and incident response.
+
+5. Developer toolchain / UI protections
+   - CI/CD pipeline stage and internal UIs.
+   - Prevents PII landing in release artifacts (screenshots, logs) and blocks UI render of sensitive fields for users without need-to-know.
+   - Add pre-commit hooks, CI checks, and front-end sanitizers.
+
+]Architecture trade-offs
+- **Scalability:** Gateway + sidecar patterns scale horizontally with service traffic; detection is lightweight and regex-first.
+- **Latency:** Use short-circuit regex checks for high-confidence A-items at the gateway to keep latency tiny; heavier NER or contextual checks run asynchronously in the pipeline (e.g., on a copy of the stream).
+- **Cost-effectiveness:** Gateway-level regex + small sidecar avoids expensive ML inference on every request; run ML/NER jobs on sampled traffic or asynchronous pipeline for accuracy improvements.
+- **Ease of integration:** Provide the detection engine as a small shared library / container image. Expose a tiny gRPC/HTTP inference endpoint for services that cannot run the library locally.
+
+ Phased rollout
+1. Start: Gateway plugin with log-only mode (detect but do not redact) + dashboards to tune rules.
+2. Phase 2: Enable inline redaction of high-confidence A-items.
+3. Phase 3: Sidecars + DaemonSet for cluster logs. Add sampled ML checks for harder-to-detect PII.
+4. Ongoing: Central governance, periodic rule updates, and automated false-positive reporting.
+
+ Observability & incident response
+- Emit events when PII is redacted: time, source service, field type (no actual PII content).
+- Allow replay of redaction decisions in a safe environment for tuning.
+- Integrate alerts for spikes in PII detection.
+
+Final note
+The best defense is defense-in-depth: block at the gateway, sanitize at service boundaries, and ensure logs/long-term storage are scrubbed before retention. Start conservative (no false positives) for business-critical paths and gradually increase rule coverage after a short observation period.
